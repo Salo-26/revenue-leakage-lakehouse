@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+.ipynb_checkpoints/
+
+# Secrets: never commit these
+.env
+.databrickscfg
+
+# Databricks local state
+.databricks/
+
+# Generated data is rebuilt from the seed, so it stays out of Git
+data/generated/

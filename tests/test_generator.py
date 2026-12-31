@@ -58,6 +58,12 @@ class GeneratorTest(unittest.TestCase):
             self.assertEqual(check_landed(folder, days)[1], [])
             self.assertEqual(list(Path(folder).rglob("answer_key*")), [])
 
+    def test_every_feed_folder_exists_from_the_start(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.data.land_until(folder, date(2026, 1, 1))
+            for feed in self.data.rows:
+                self.assertTrue((Path(folder) / feed).is_dir(), feed)
+
     def test_other_settings_cannot_mix_into_the_same_folder(self):
         with tempfile.TemporaryDirectory() as folder:
             self.data.land_until(folder, date(2026, 1, 3))

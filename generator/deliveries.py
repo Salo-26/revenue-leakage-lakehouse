@@ -160,6 +160,8 @@ class Dataset:
         if stamp.exists() and json.loads(stamp.read_text()) != settings:
             raise ValueError(f"{folder} already holds data made with other settings. Empty it first.")
         write(stamp, json.dumps(settings))
+        for feed in self.rows:  # some feeds send nothing for weeks, but the pipeline must be able to watch them
+            (folder / feed).mkdir(exist_ok=True)
 
         todo = [day for day in sorted(self.files)
                 if day <= last_day and not (folder / f"control/{day}.json").exists()]

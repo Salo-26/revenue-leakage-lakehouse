@@ -18,13 +18,10 @@ ops = f"{catalog}.{env}_ops"
 
 # ---- 1. Quarantine -----------------------------------------------------------
 
-# Filled by one flow per feed, in silver_billing.py and silver_crm.py.
-# A new feed can be added later without rebuilding the table.
-dp.create_streaming_table(
-    name=f"{ops}.quarantine",
-    comment="Broken rows with the reasons, exactly as they arrived",
-    table_properties={"quality": "quarantine"},
-)
+@dp.table(name=f"{ops}.quarantine", comment="Broken rows with the reasons, exactly as they arrived", table_properties={"quality": "quarantine"})
+def quarantine():
+    """The rules live beside each Silver table, in silver_billing.py and silver_crm.py."""
+    return spark.readStream.table("broken_billing_rows").unionByName(spark.readStream.table("broken_crm_rows"))
 
 
 @dp.materialized_view(name=f"{ops}.quarantine_status", comment="Which broken rows were corrected, and how long it took")

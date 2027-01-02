@@ -17,7 +17,6 @@ catalog = spark.conf.get("leakage.catalog", "workspace")
 env = spark.conf.get("leakage.env", "dev")
 bronze = f"{catalog}.{env}_bronze"
 silver = f"{catalog}.{env}_silver"
-ops = f"{catalog}.{env}_ops"
 
 
 def convert(column, kind):
@@ -26,7 +25,7 @@ def convert(column, kind):
     return F.expr(f"try_cast({column} AS {kind})").alias(column)
 
 
-good_rows_of = []  # one function per feed, used by the good_rows view below
+good_rows_of, broken_rows_of = [], []  # one function per feed, used by the two views below
 
 
 def billing_feed(feed, table, key, sequence, columns, rules, recognise_by, comment):
@@ -52,9 +51,7 @@ def billing_feed(feed, table, key, sequence, columns, rules, recognise_by, comme
     dp.create_auto_cdc_flow(
         target=f"{silver}.{table}", source=f"{table}_rows", keys=[key], sequence_by=sequence, stored_as_scd_type=1)
 
-    # The quarantine table is defined in quality.py. Each feed adds its broken rows through its own flow.
-    @dp.append_flow(target=f"{ops}.quarantine", name=f"quarantine_{feed}")
-    def broken():
+    def broken_rows():
         problems = F.array_compact(F.array(*[F.when(~F.expr(test), F.lit(reason)) for reason, test in rules.items()]))
         return (
             typed(spark.readStream)
@@ -74,6 +71,7 @@ def billing_feed(feed, table, key, sequence, columns, rules, recognise_by, comme
             F.col(sequence).alias("version_at"), "amount", F.col("_delivered_on").alias("delivered_on"))
 
     good_rows_of.append(good_rows)
+    broken_rows_of.append(broken_rows)
 
 
 AMOUNT = {
@@ -120,6 +118,12 @@ billing_feed(
 def good_rows():
     """Every billing row that passed its rules, repeats included. quality.py counts with it."""
     return reduce(lambda a, b: a.unionByName(b), [rows() for rows in good_rows_of])
+
+
+@dp.temporary_view(name="broken_billing_rows")
+def broken_billing_rows():
+    """Every billing row that failed a rule. quality.py puts them in quarantine."""
+    return reduce(lambda a, b: a.unionByName(b), [rows() for rows in broken_rows_of])
 
 
 @dp.materialized_view(name=f"{silver}.price_list", comment="Price history, worked out by comparing the weekly copies")

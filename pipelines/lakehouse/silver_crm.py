@@ -13,7 +13,6 @@ catalog = spark.conf.get("leakage.catalog", "workspace")
 env = spark.conf.get("leakage.env", "dev")
 bronze = f"{catalog}.{env}_bronze"
 silver = f"{catalog}.{env}_silver"
-ops = f"{catalog}.{env}_ops"
 
 HEADER = """entityName STRING, recordIds ARRAY<STRING>, changeType STRING, transactionKey STRING,
     sequenceNumber INT, commitTimestamp BIGINT, commitNumber BIGINT, changedFields ARRAY<STRING>"""
@@ -88,25 +87,25 @@ def crm_change():
     return parsed_events().unionByName(parsed_rereads())
 
 
-def quarantine_unreadable(feed, schema, readable):
-    @dp.append_flow(target=f"{ops}.quarantine", name=f"quarantine_{feed}")
-    def broken():
-        empty = F.lit(None).cast("string")
-        return (
-            spark.readStream.table(f"{bronze}.{feed}")
-            .withColumn("parsed", F.from_json("value", schema))
-            .where(f"NOT ({readable})")
-            .select(
-                F.lit(feed).alias("feed"), empty.alias("record_id"),
-                F.array(F.lit("line is not a readable CRM record")).alias("problems"),
-                F.col("value").alias("received_row"), empty.alias("match_key"),
-                F.col("_source_file").alias("source_file"), F.col("_delivered_on").alias("delivered_on"),
-                F.col("_loaded_at").alias("loaded_at"))
-        )
+def unreadable(feed, schema, readable):
+    empty = F.lit(None).cast("string")
+    return (
+        spark.readStream.table(f"{bronze}.{feed}")
+        .withColumn("parsed", F.from_json("value", schema))
+        .where(f"NOT ({readable})")
+        .select(
+            F.lit(feed).alias("feed"), empty.alias("record_id"),
+            F.array(F.lit("line is not a readable CRM record")).alias("problems"),
+            F.col("value").alias("received_row"), empty.alias("match_key"),
+            F.col("_source_file").alias("source_file"), F.col("_delivered_on").alias("delivered_on"),
+            F.col("_loaded_at").alias("loaded_at"))
+    )
 
 
-quarantine_unreadable("crm_events", EVENT, READABLE_EVENT)
-quarantine_unreadable("crm_rereads", REREAD, READABLE_REREAD)
+@dp.temporary_view(name="broken_crm_rows")
+def broken_crm_rows():
+    """Every CRM line that could not be read. quality.py puts them in quarantine."""
+    return unreadable("crm_events", EVENT, READABLE_EVENT).unionByName(unreadable("crm_rereads", REREAD, READABLE_REREAD))
 
 
 # ---- 2. Apply the changes ----------------------------------------------------

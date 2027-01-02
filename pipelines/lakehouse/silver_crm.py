@@ -13,6 +13,7 @@ catalog = spark.conf.get("leakage.catalog", "workspace")
 env = spark.conf.get("leakage.env", "dev")
 bronze = f"{catalog}.{env}_bronze"
 silver = f"{catalog}.{env}_silver"
+ops = f"{catalog}.{env}_ops"
 
 HEADER = """entityName STRING, recordIds ARRAY<STRING>, changeType STRING, transactionKey STRING,
     sequenceNumber INT, commitTimestamp BIGINT, commitNumber BIGINT, changedFields ARRAY<STRING>"""
@@ -30,12 +31,21 @@ FIELD_LIST = ", ".join(f"{name} {kind}" for name, kind in FIELDS.items())
 
 # ---- 1. One row per record and change ---------------------------------------
 
+# A line that fails its test would vanish without a trace or stop the run, so it goes to quarantine.
+EVENT = f"ChangeEventHeader STRUCT<{HEADER}>, {FIELD_LIST}"
+REREAD = f"entityName STRING, recordId STRING, record STRUCT<{FIELD_LIST}>"
+READABLE_EVENT = """parsed.ChangeEventHeader.entityName IS NOT NULL AND parsed.ChangeEventHeader.commitTimestamp IS NOT NULL
+    AND coalesce(size(parsed.ChangeEventHeader.recordIds), 0) > 0"""
+READABLE_REREAD = "parsed.entityName IS NOT NULL AND parsed.recordId IS NOT NULL AND parsed.record.LastModifiedDate IS NOT NULL"
+
+
 def parsed_events():
-    e = F.from_json("value", f"ChangeEventHeader STRUCT<{HEADER}>, {FIELD_LIST}")
     header = "e.ChangeEventHeader"
     return (
         spark.readStream.table(f"{bronze}.crm_events")
-        .select(e.alias("e"), "_delivered_on")
+        .select(F.from_json("value", EVENT).alias("parsed"), "_delivered_on")
+        .where(READABLE_EVENT)
+        .select(F.col("parsed").alias("e"), "_delivered_on")
         .select(
             F.col(f"{header}.entityName").alias("entity"),
             F.explode(f"{header}.recordIds").alias("record_id"),  # one event can cover several records
@@ -53,10 +63,11 @@ def parsed_events():
 
 def parsed_rereads():
     """A re-read holds the full record. It takes the time of the change that the gap event left out."""
-    r = F.from_json("value", f"entityName STRING, recordId STRING, record STRUCT<{FIELD_LIST}>")
     return (
         spark.readStream.table(f"{bronze}.crm_rereads")
-        .select(r.alias("r"), "_delivered_on")
+        .select(F.from_json("value", REREAD).alias("parsed"), "_delivered_on")
+        .where(READABLE_REREAD)
+        .select(F.col("parsed").alias("r"), "_delivered_on")
         .select(
             F.col("r.entityName").alias("entity"),
             F.col("r.recordId").alias("record_id"),
@@ -75,6 +86,27 @@ def parsed_rereads():
 @dp.table(name=f"{silver}.crm_change", comment="Every CRM change, one row per record", table_properties={"quality": "silver"})
 def crm_change():
     return parsed_events().unionByName(parsed_rereads())
+
+
+def quarantine_unreadable(feed, schema, readable):
+    @dp.append_flow(target=f"{ops}.quarantine", name=f"quarantine_{feed}")
+    def broken():
+        empty = F.lit(None).cast("string")
+        return (
+            spark.readStream.table(f"{bronze}.{feed}")
+            .withColumn("parsed", F.from_json("value", schema))
+            .where(f"NOT ({readable})")
+            .select(
+                F.lit(feed).alias("feed"), empty.alias("record_id"),
+                F.array(F.lit("line is not a readable CRM record")).alias("problems"),
+                F.col("value").alias("received_row"), empty.alias("match_key"),
+                F.col("_source_file").alias("source_file"), F.col("_delivered_on").alias("delivered_on"),
+                F.col("_loaded_at").alias("loaded_at"))
+        )
+
+
+quarantine_unreadable("crm_events", EVENT, READABLE_EVENT)
+quarantine_unreadable("crm_rereads", REREAD, READABLE_REREAD)
 
 
 # ---- 2. Apply the changes ----------------------------------------------------
